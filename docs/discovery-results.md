@@ -42,3 +42,34 @@ for-profit -- 37 proprietary vs 21 nonprofit.
 93 Houston-metro facility MRFs found, ~37 GB total. HCA file sizes repeat exactly
 (1908.2 MB x4, 1179.6 MB x5), suggesting one file per market referenced by many
 facilities; dedup by content hash before downloading.
+
+## Centralized MRF hosting (important structural finding)
+
+Tenet-owned hospitals (Hospitals of Providence, Valley Baptist) publish a blocked
+`cms-hpt.txt` on their own marketing domain, but the MRFs themselves live on a
+vendor host: `mrfs.hyvehealthcare.com/TenetHealth/`. That host is fully open --
+HTTP 200, no WAF.
+
+**The block guards the discovery file, not the data.** So a hospital can appear
+inaccessible while its prices are freely downloadable, if you can obtain the URL.
+
+### Do not enumerate the vendor index
+
+`mrfs.hyvehealthcare.com/TenetHealth/` serves a directory index, but its banner
+states the contents are a **STAGING environment**: "NOT final and may contain
+incomplete or inaccurate data... Do NOT share or publish links to these files...
+Do NOT use these files for production or compliance purposes."
+
+Policy for this project: **use only `mrf-url` values published in a hospital's own
+`cms-hpt.txt`.** That is the URL the hospital legally attests to. Harvesting a
+vendor's staging directory would violate the posted notice and risks publishing
+figures from files the vendor has flagged as inaccurate.
+
+## Confirmed inaccessible (human-verified)
+
+| System | Finding |
+|---|---|
+| Select Medical | 403 to automated requests **and** blocked in a human browser. Potential 45 CFR 180.50 violation -- the file must be reachable "without any other impediment". |
+
+Human verification matters: it separates bot-blocking from genuine inaccessibility.
+Only the latter is defensible as a compliance finding.
