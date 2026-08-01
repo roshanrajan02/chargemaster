@@ -285,6 +285,16 @@ def to_parquet(path: str, out_dir: str) -> tuple[int, int]:
     return rows, (os.path.getsize(out) if os.path.exists(out) else 0)
 
 
+
+def _worker(path: str, out_dir: str, discard: bool) -> tuple[int, int, int]:
+    """Parse one file in a subprocess. Returns (rows, parquet_bytes, raw_bytes)."""
+    raw = os.path.getsize(path)
+    n, w = to_parquet(path, out_dir)
+    if discard and os.path.exists(path):
+        os.remove(path)
+    return n, w, raw
+
+
 if __name__ == "__main__":
     src = "data/transparency/mrfs"
     dst = "data/parquet"
@@ -299,20 +309,29 @@ if __name__ == "__main__":
     if only:
         files = files[:only]
 
-    done = rows_tot = raw_tot = pq_tot = 0
+    todo = []
     for f in files:
         stem = re.sub(r"\.[^.]+$", "", os.path.basename(f))
-        if os.path.exists(os.path.join(dst, stem + ".parquet")):
-            continue
-        raw = os.path.getsize(f)
-        try:
-            n, w = to_parquet(f, dst)
-        except Exception as e:
-            print(f"  FAIL {os.path.basename(f)[:52]}: {type(e).__name__}: {str(e)[:70]}", flush=True)
-            continue
-        done += 1; rows_tot += n; raw_tot += raw; pq_tot += w
-        print(f"  {n:>9,} rows  {raw/1e6:8.1f}MB -> {w/1e6:6.1f}MB  {os.path.basename(f)[:46]}", flush=True)
-        if discard:
-            os.remove(f)
+        if not os.path.exists(os.path.join(dst, stem + ".parquet")):
+            todo.append(f)
+    # Largest first: long jobs start early so the tail does not serialize behind them.
+    todo.sort(key=os.path.getsize, reverse=True)
+
+    workers = int(os.environ.get("PARSE_WORKERS", max(2, (os.cpu_count() or 4) - 2)))
+    print(f"parsing {len(todo)} files across {workers} workers", flush=True)
+
+    done = rows_tot = raw_tot = pq_tot = 0
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_worker, f, dst, discard): f for f in todo}
+        for fut in as_completed(futs):
+            f = futs[fut]
+            try:
+                n, w, raw = fut.result()
+            except Exception as e:
+                print(f"  FAIL {os.path.basename(f)[:52]}: {type(e).__name__}: {str(e)[:70]}", flush=True)
+                continue
+            done += 1; rows_tot += n; raw_tot += raw; pq_tot += w
+            print(f"  {n:>9,} rows  {raw/1e6:8.1f}MB -> {w/1e6:6.1f}MB  {os.path.basename(f)[:46]}", flush=True)
     ratio = (raw_tot / pq_tot) if pq_tot else 0
     print(f"\n{done} files | {rows_tot:,} rows | {raw_tot/1e9:.2f} GB raw -> {pq_tot/1e9:.3f} GB parquet ({ratio:.0f}x)")
