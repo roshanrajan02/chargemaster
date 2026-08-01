@@ -1,0 +1,17 @@
+# Data — regenerable or large
+data/synthea/
+data/transparency/
+data/raw/
+*.parquet
+*.duckdb
+*.jar
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
