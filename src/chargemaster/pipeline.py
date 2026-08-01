@@ -71,7 +71,19 @@ if __name__ == "__main__":
     recs = json.load(open("data/transparency/national_mrf_urls.json"))
 
     todo = [r for r in recs if not os.path.exists(os.path.join(PQ, stem_for(r) + ".parquet"))]
-    log(f"START {len(todo)}/{len(recs)} facilities need processing (batch budget {BATCH_GB} GB)")
+
+    # Attach known content lengths so batches can be bounded by BYTES, not count.
+    # File sizes are wildly skewed -- median 56 MB but one file is 43.6 GB -- so a
+    # fixed file count gives no disk guarantee at all.
+    sizes = {}
+    for mf in ("data/transparency/all_mrf_manifest.json", "data/transparency/new_manifest.json"):
+        if os.path.exists(mf):
+            for r in json.load(open(mf)):
+                if r.get("bytes"):
+                    sizes[r["url"]] = r["bytes"]
+    todo.sort(key=lambda r: sizes.get(r["url"], 0))     # small first: coverage early
+    log(f"START {len(todo)}/{len(recs)} facilities | budget {BATCH_GB} GB/batch | "
+        f"sizes known for {sum(1 for r in todo if r['url'] in sizes)}")
 
     batch, spent, rows_all, pq_all, n_done, n_fail = [], 0, 0, 0, 0, 0
 
@@ -98,11 +110,17 @@ if __name__ == "__main__":
                     os.remove(p)          # discard raw regardless
         log(f"  [{n_done} done, {n_fail} failed] {rows_all:,} rows -> {pq_all/1e9:.2f} GB parquet")
 
+    cap = BATCH_GB * 1e9
     for rec in todo:
-        batch.append(rec)
-        if len(batch) >= 25:
-            flush(batch)
-            batch = []
+        b = sizes.get(rec["url"], 300_000_000)          # assume ~median when unknown
+        if b > cap:                                     # oversized: run it alone
+            flush(batch); batch, spent = [], 0
+            log(f"  oversized {b/1e9:.1f} GB -> solo batch")
+            flush([rec])
+            continue
+        if spent + b > cap or len(batch) >= 40:
+            flush(batch); batch, spent = [], 0
+        batch.append(rec); spent += b
     flush(batch)
 
     log(f"DONE {n_done} facilities | {rows_all:,} rows | {pq_all/1e9:.2f} GB parquet | {n_fail} failed")
