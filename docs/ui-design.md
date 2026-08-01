@@ -1,0 +1,138 @@
+# UI design sketch
+
+## The thesis the interface has to carry
+
+A price on its own tells nobody anything. "$2,585" is not a finding. Everything
+that landed in this project was **comparative**:
+
+- 7.9x between payers for the same procedure at the same hospital
+- chargemaster sitting 9.2x above the best negotiated rate
+- your coverage bucket mattering more than your hospital choice
+
+So the interface is a **comparison engine**, not a price lookup. A search box that
+returns a number would be the obvious build and the least interesting result.
+
+## Audiences, in priority order
+
+1. **Curious engineers** -- the share-it audience. Need one striking number in the
+   first five seconds and real SQL underneath if they want it.
+2. **Someone facing a decision** -- specifically the uninsured, where hospital
+   choice actually moves their bill.
+3. **Researchers and journalists** -- need methodology, coverage rates, and export.
+
+## The views
+
+### 1. The Spread  (the flagship)
+
+Pick a procedure -> what different payers pay **at one hospital**.
+
+```
+CPT 45378  Colonoscopy, diagnostic        MD Anderson
+─────────────────────────────────────────────────────
+chargemaster                     $3,006
+Multiplan                        $2,585   ▓▓▓▓▓▓▓▓▓▓
+Aetna PPO                        $1,910   ▓▓▓▓▓▓▓
+KelseyCare MA                    $1,322   ▓▓▓▓▓
+VA Care                          $1,092   ▓▓▓▓
+Texas Children's                   $328   ▓
+─────────────────────────────────────────────────────
+7.9x spread · 74 of 118 payer-plans disclosed
+```
+
+This is the view nobody can currently produce. Lead with it.
+
+### 2. The Market
+
+Same procedure **across hospitals** in a metro. Answers "where is this cheapest,
+and by how much."
+
+### 3. Your Exposure  (the counterintuitive one)
+
+Given a coverage archetype, split the same episode into what *you* pay vs what
+*the insurer* pays.
+
+| archetype | patient | insurer |
+|---|---|---|
+| ACA plan, in-network | capped at OOP max | varies 3-5x |
+| ACA plan, out-of-network | often uncapped | -- |
+| Original Medicare, no supplement | 20%, **uncapped** | 80% |
+| Medicare Advantage | capped, narrow network | -- |
+| Uninsured | **full chargemaster, uncapped** | none |
+
+The finding: for a catastrophic episode an insured patient often pays the same
+regardless of hospital, while the insurer's cost swings enormously -- and the
+uninsured patient bears the entire swing. That inversion is the most shareable
+thing in the dataset.
+
+### 4. The Population  (post-Synthea join)
+
+A demographically accurate metro population, priced. "What does Houston's care
+cost, by payer mix?" The actuarial view -- and the only one that needs Synthea.
+
+### 5. Coverage & Compliance
+
+Which hospitals actually publish usable data. A byproduct of collection, but a
+genuine public good: 183 dead links at one national system, one hospital blocking
+human and automated access alike, and files ranging from 56 MB to 43.6 GB.
+
+## Aggregation layer
+
+Raw corpus is ~20 GB of Parquet -- far too much for a browser. Pre-aggregate into
+small, static files. Sizes are estimates to be confirmed post-collection.
+
+| table | grain | est. size | feeds |
+|---|---|---|---|
+| `rate_facts` | code x hospital x payer-plan | 2-4 GB | Spread (drill-down) |
+| `code_hospital` | code x hospital: min/p25/median/p75/max, n_payers, gross, cash | 200-400 MB | Spread, Market |
+| `code_market` | code x state/metro: hospital distribution | 50-100 MB | Market |
+| `code_dict` | code -> description, volume rank | < 10 MB | search |
+| `hospital_dim` | CCN, name, system, state, ownership, coverage % | < 1 MB | everything |
+| `compliance` | system -> reachable, dead links, format, size | < 1 MB | view 5 |
+
+Only `code_hospital` and smaller need to load for the default experience.
+`rate_facts` is fetched by range request when a user drills in.
+
+## Architecture
+
+**DuckDB-WASM over static Parquet.** DuckDB compiles to WebAssembly and queries
+remote Parquet via HTTP range requests -- it pulls only the byte ranges needed.
+That means:
+
+- no backend, no database server, no hosting cost beyond a CDN
+- real SQL in the browser; power users get a query box
+- the same Parquet files feed the MCP server, so both front doors share one
+  artifact
+
+Next.js static export -> any CDN. Parquet files alongside.
+
+## Landmines
+
+**CPT descriptions are AMA copyright.** We can publish CPT *codes* but not AMA's
+descriptors. Hospital-supplied `description` text is the hospital's own -- but it
+is frequently the AMA descriptor verbatim. Safest path: prefer HCPCS descriptions
+(CMS, public domain), show hospital text with attribution, and never ship a
+CPT->description dictionary as a standalone file.
+
+**Data quality will produce false headlines.** Raw min/max yields a 210,518x
+"spread" driven by a $0.31 placeholder. Every comparison must:
+- floor negotiated rates (drop <= $1)
+- require n_payers >= some threshold before quoting a spread
+- prefer p25/p75 over min/max
+- state the disclosure rate alongside every figure
+
+**518 distinct payer names** for far fewer real payers. "BCBS-TX",
+"BlueCrossBlueShield", "Blue Cross Blue Shield of Texas" are one entity. Cross-
+hospital comparison is meaningless until these are normalized -- this is the
+single biggest analytical task remaining after collection.
+
+**Coverage is a convenience sample.** 2,112 facilities against 3,115 acute care
+hospitals nationally, weighted toward large systems. Fine for "here is what
+variation looks like"; not fine for state-vs-state claims. Say so in the UI.
+
+## Build order
+
+1. Payer normalization (blocks everything comparative)
+2. Quality filters + `code_hospital` aggregate
+3. View 1 (Spread) as a static prototype -- validates the whole stack
+4. Views 2 and 5
+5. Synthea join -> views 3 and 4
