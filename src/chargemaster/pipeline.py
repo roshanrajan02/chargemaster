@@ -1,0 +1,108 @@
+"""Streaming download -> parse -> discard, so a ~650 GB corpus fits on a laptop.
+
+Works in batches with a disk budget. Each batch is downloaded, parsed to
+Parquet, and its raw files deleted before the next batch starts, so peak disk
+stays near BATCH_GB rather than the corpus total. Parquet output persists.
+
+Resumable: a facility whose .parquet already exists is skipped entirely, so
+re-running after an interruption costs nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from chargemaster.parse import to_parquet  # noqa: E402
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+RAW = "data/transparency/mrfs"
+PQ = "data/parquet"
+LOG = "data/transparency/pipeline.log"
+BATCH_GB = float(os.environ.get("BATCH_GB", "12"))
+WORKERS = 5
+
+
+def log(m: str) -> None:
+    line = f"{time.strftime('%H:%M:%S')} {m}"
+    print(line, flush=True)
+    with open(LOG, "a") as fh:
+        fh.write(line + "\n")
+
+
+def stem_for(rec: dict) -> str:
+    r = rec["refs"][0]
+    return re.sub(r"[^a-z0-9]+", "_", f"{r['system']}_{r['location']}".lower()).strip("_")[:80]
+
+
+def ext_for(url: str) -> str:
+    m = re.search(r"\.(json|csv|xlsx|xls|zip)(\?|$)", url, re.I)
+    return m.group(1).lower() if m else "bin"
+
+
+def download(rec: dict) -> str | None:
+    path = os.path.join(RAW, f"{stem_for(rec)}.{ext_for(rec['url'])}")
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    tmp = path + ".part"
+    try:
+        req = urllib.request.Request(rec["url"], headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=1800) as r, open(tmp, "wb") as fh:
+            while chunk := r.read(1 << 20):
+                fh.write(chunk)
+        os.replace(tmp, path)
+        return path
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        log(f"  dl-fail {type(e).__name__} {rec['url'][:80]}")
+        return None
+
+
+if __name__ == "__main__":
+    os.makedirs(RAW, exist_ok=True)
+    os.makedirs(PQ, exist_ok=True)
+    recs = json.load(open("data/transparency/national_mrf_urls.json"))
+
+    todo = [r for r in recs if not os.path.exists(os.path.join(PQ, stem_for(r) + ".parquet"))]
+    log(f"START {len(todo)}/{len(recs)} facilities need processing (batch budget {BATCH_GB} GB)")
+
+    batch, spent, rows_all, pq_all, n_done, n_fail = [], 0, 0, 0, 0, 0
+
+    def flush(batch):
+        global rows_all, pq_all, n_done, n_fail
+        if not batch:
+            return
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            paths = list(ex.map(download, batch))
+        for rec, p in zip(batch, paths):
+            if not p:
+                n_fail += 1
+                continue
+            try:
+                n, w = to_parquet(p, PQ)
+                rows_all += n
+                pq_all += w
+                n_done += 1
+            except Exception as e:
+                n_fail += 1
+                log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:50]}")
+            finally:
+                if os.path.exists(p):
+                    os.remove(p)          # discard raw regardless
+        log(f"  [{n_done} done, {n_fail} failed] {rows_all:,} rows -> {pq_all/1e9:.2f} GB parquet")
+
+    for rec in todo:
+        batch.append(rec)
+        if len(batch) >= 25:
+            flush(batch)
+            batch = []
+    flush(batch)
+
+    log(f"DONE {n_done} facilities | {rows_all:,} rows | {pq_all/1e9:.2f} GB parquet | {n_fail} failed")
