@@ -70,6 +70,25 @@ def _f(v) -> float | None:
         return None
 
 
+_STR_FIELDS = {f.name for f in SCHEMA if pa.types.is_string(f.type)}
+
+
+def _coerce(rec: dict) -> dict:
+    """Some publishers emit arrays where the spec implies a scalar.
+
+    CommonSpirit, for example, ships location_name as
+    ['CHI Saint Joseph Health - Flaget Memorial Hospital']. Arrow rejects a list
+    for a string column, so flatten before the table is built.
+    """
+    for k in _STR_FIELDS:
+        v = rec.get(k)
+        if isinstance(v, (list, tuple)):
+            rec[k] = "; ".join(str(x) for x in v if x is not None) or None
+        elif v is not None and not isinstance(v, str):
+            rec[k] = str(v)
+    return rec
+
+
 def _state(addr: str) -> str | None:
     for m in re.finditer(r"\b([A-Z]{2})\b", addr or ""):
         if m.group(1) in STATES:
@@ -178,7 +197,7 @@ def _json_items(path: str, fh) -> Iterator[tuple[dict, dict]]:
 def parse_json(path: str, fh) -> Iterator[dict]:
     for head, it in _json_items(path, fh):
         addr = head.get("hospital_address")
-        addr = " ".join(addr) if isinstance(addr, list) else (addr or "")
+        addr = " ".join(str(a) for a in addr) if isinstance(addr, list) else (addr or "")
         base = {"source_file": os.path.basename(path),
                 "hospital_name": head.get("hospital_name"),
                 "location_name": head.get("location_name") or head.get("hospital_name"),
@@ -248,7 +267,7 @@ def to_parquet(path: str, out_dir: str) -> tuple[int, int]:
     writer, batch, rows = None, [], 0
     try:
         for rec in parse_any(path):
-            batch.append(rec)
+            batch.append(_coerce(rec))
             if len(batch) >= BATCH:
                 tbl = pa.Table.from_pylist(batch, schema=SCHEMA)
                 writer = writer or pq.ParquetWriter(out, SCHEMA, compression="zstd")
