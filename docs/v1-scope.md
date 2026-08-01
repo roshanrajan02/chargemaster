@@ -21,10 +21,15 @@ If the spread is as wide as expected, that table alone is the finding. Everythin
 4. **Crosswalk** SNOMED → CPT/HCPCS for those 20 procedures. This is the hard part and the honest limiter.
 5. **Join and report** — priced three ways, with the match rate stated.
 
-## Open decisions
+## Metro: Houston, TX
 
-- **Metro.** Should be somewhere with intuitions available — when the data looks wrong, local knowledge is what tells you whether it's a bug or reality.
-- **Hospitals.** Driven by which files are actually parseable, not by which hospitals are interesting.
+Chosen deliberately, not for convenience:
+
+- **Texas Medical Center** puts academic (MD Anderson, Baylor St. Luke's), large nonprofit system (Houston Methodist, Memorial Hermann), and for-profit chain (HCA Houston) hospitals in one market. Widest achievable price spread for identical procedures without crossing metros.
+- **Texas has the highest uninsured rate in the US and did not expand Medicaid.** The coverage archetype where hospital choice matters most — uninsured, uncapped, billed at chargemaster — is a large share of this population rather than an edge case. Synthea's payer assignment will reflect that.
+- Cancer care at MD Anderson versus a community hospital is the sharpest available version of the comparison.
+
+**Hospitals** to be driven by which transparency files are actually parseable, not by which hospitals are interesting. Document the ones that fail — that list is itself a finding.
 
 ## Honest limitations to carry into every output
 
