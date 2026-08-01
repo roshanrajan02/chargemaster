@@ -73,3 +73,29 @@ figures from files the vendor has flagged as inaccurate.
 
 Human verification matters: it separates bot-blocking from genuine inaccessibility.
 Only the latter is defensible as a compliance finding.
+
+## Correction: most "failures" were not non-compliance
+
+Human verification collapsed category A from 5 systems to 1:
+
+| System | Actual status |
+|---|---|
+| Hospitals of Providence (Tenet) | Recovered -- 5 MRFs via manual retrieval |
+| Valley Baptist (Tenet) | Recovered -- 3 MRFs via manual retrieval |
+| MultiCare Deaconess | **Not a failure** -- legacy domain 301s to multicare.org; already covered |
+| Yakima Valley Memorial | **Not a failure** -- legacy domain post-merger; already covered |
+| Select Medical | **Genuinely inaccessible** -- blocked to automated and human access alike |
+
+**1 confirmed hard block out of 67 systems probed.**
+
+### Methodological lesson
+
+Three failure modes are indistinguishable to a script:
+
+1. WAF blocking automated access (a compliance finding under 45 CFR 180.50)
+2. Stale domains after acquisition or merger (my error, not theirs)
+3. Genuine non-compliance
+
+Only (1) and (3) are findings. Separating them required a human with a browser.
+Any published compliance rate from this project must state that automated probing
+alone overstates non-compliance -- here it did so by 5x.
