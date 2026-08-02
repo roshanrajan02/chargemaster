@@ -136,3 +136,33 @@ variation looks like"; not fine for state-vs-state claims. Say so in the UI.
 3. View 1 (Spread) as a static prototype -- validates the whole stack
 4. Views 2 and 5
 5. Synthea join -> views 3 and 4
+
+## Aggregation layer: built
+
+```
+code_hospital.parquet         3,216,658 rows   131.0 MB
+code_hospital_payer.parquet  30,350,464 rows   262.3 MB
+code_dict.parquet                48,576 rows     1.2 MB
+hospital_dim.parquet                475 rows     0.0 MB
+```
+
+Sized correctly for DuckDB-WASM over HTTP range requests. Only `code_hospital`
+and smaller need to load for the default experience.
+
+### Outlier filtering is not optional
+
+Source files contain impossible values. At Duke, code J7195 (coagulation factor)
+lists the same payer twice -- once at $1,780.59 and once at $12,246,752.27.
+Across the corpus, 16,943 rates exceed $1M (0.057%) spread over 139 hospitals.
+They are rare, but they are always the *maximum*, so they destroy any max-based
+statistic. An unfiltered "widest spread" query returned 6,160x.
+
+A flat dollar ceiling is the wrong fix -- a heart transplant genuinely costs
+$500k. Instead each code gets a reference price from its **cross-hospital
+median**, and individual rates more than 50x away in either direction are
+rejected. That rejected 1,455,069 rates (0.589%) and brought the widest
+defensible spread to 270x, on items where that is plausible: bone marrow
+transplant, eculizumab, nivolumab.
+
+Every published figure must therefore carry: n_payers, disclosure rate, and the
+fact that outlier filtering was applied.
