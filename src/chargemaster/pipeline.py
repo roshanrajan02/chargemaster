@@ -46,6 +46,10 @@ def ext_for(url: str) -> str:
     return m.group(1).lower() if m else "bin"
 
 
+SOCK_TIMEOUT = 120        # per-read; a stalled server trips this fast
+MAX_SECONDS = 900         # hard wall-clock ceiling per file
+
+
 def download(rec: dict) -> str | None:
     path = os.path.join(RAW, f"{stem_for(rec)}.{ext_for(rec['url'])}")
     if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -53,9 +57,12 @@ def download(rec: dict) -> str | None:
     tmp = path + ".part"
     try:
         req = urllib.request.Request(rec["url"], headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=1800) as r, open(tmp, "wb") as fh:
+        started = time.time()
+        with urllib.request.urlopen(req, timeout=SOCK_TIMEOUT) as r, open(tmp, "wb") as fh:
             while chunk := r.read(1 << 20):
                 fh.write(chunk)
+                if time.time() - started > MAX_SECONDS:
+                    raise TimeoutError(f"exceeded {MAX_SECONDS}s")
         os.replace(tmp, path)
         return path
     except Exception as e:
@@ -92,8 +99,15 @@ if __name__ == "__main__":
         if not batch:
             return
         with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            paths = list(ex.map(download, batch))
-        for rec, p in zip(batch, paths):
+            futs = {ex.submit(download, rec): rec for rec in batch}
+            results = []
+            for fut in as_completed(futs, timeout=MAX_SECONDS * 2):
+                try:
+                    results.append(fut.result())
+                except Exception as e:
+                    log(f"  dl-timeout {type(e).__name__}")
+                    results.append(None)
+        for p in results:
             if not p:
                 n_fail += 1
                 continue
