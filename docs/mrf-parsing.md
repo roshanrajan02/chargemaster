@@ -93,3 +93,16 @@ appear to be genuine non-disclosure rather than a parsing gap.
 **Lesson:** cross-check derived metrics by source format. A parser that reports
 success while dropping the most valuable column is far more dangerous than one
 that crashes.
+
+### Fix verified on live data
+
+Files parsed after the tall-format fix, CSV-sourced only:
+
+```
+before fix:  0.9M negotiated of 54.5M rows   (1.7%)
+after fix:  33.6M negotiated of 46.2M rows   (72.7%)
+```
+
+Now consistent with JSON-sourced disclosure (84%), which is what it should have
+been throughout. The bug was suppressing tens of millions of negotiated rates
+while reporting success.
