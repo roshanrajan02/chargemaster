@@ -47,7 +47,15 @@ def ext_for(url: str) -> str:
 
 
 SOCK_TIMEOUT = 120        # per-read; a stalled server trips this fast
-MAX_SECONDS = 900         # hard wall-clock ceiling per file
+STALL_SECONDS = 300       # abort only if no bytes arrive for this long
+MAX_SECONDS = 6 * 3600    # absolute backstop; a healthy file never reaches it
+
+# A fixed wall-clock ceiling silently caps file SIZE, not just duration. At the
+# ~3.4 MB/s these hosts deliver, the earlier 900s limit could not finish anything
+# above ~3 GB, which quietly condemned all 50 files over 2 GB (178 GB, half the
+# remaining corpus) to permanent TimeoutError and made healthy publishers like
+# UPMC and Utah look dead. Progress, not elapsed time, is the right thing to
+# police: a slow-but-advancing transfer is fine, a stalled one is not.
 
 
 def download(rec: dict) -> str | None:
@@ -57,12 +65,19 @@ def download(rec: dict) -> str | None:
     tmp = path + ".part"
     try:
         req = urllib.request.Request(rec["url"], headers={"User-Agent": UA})
-        started = time.time()
+        started = last_byte = time.time()
         with urllib.request.urlopen(req, timeout=SOCK_TIMEOUT) as r, open(tmp, "wb") as fh:
-            while chunk := r.read(1 << 20):
+            while True:
+                chunk = r.read(1 << 20)
+                now = time.time()
+                if not chunk:
+                    break
                 fh.write(chunk)
-                if time.time() - started > MAX_SECONDS:
+                if now - started > MAX_SECONDS:
                     raise TimeoutError(f"exceeded {MAX_SECONDS}s")
+                if now - last_byte > STALL_SECONDS:
+                    raise TimeoutError(f"stalled {STALL_SECONDS}s")
+                last_byte = now
         os.replace(tmp, path)
         return path
     except Exception as e:
@@ -101,7 +116,9 @@ if __name__ == "__main__":
         with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             futs = {ex.submit(download, rec): rec for rec in batch}
             results = []
-            for fut in as_completed(futs, timeout=MAX_SECONDS * 2):
+            # Each download polices itself (stall + absolute cap), so the batch
+            # only needs a backstop well above the slowest legitimate transfer.
+            for fut in as_completed(futs, timeout=MAX_SECONDS + 1800):
                 try:
                     results.append(fut.result())
                 except Exception as e:
