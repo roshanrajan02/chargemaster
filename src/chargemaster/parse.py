@@ -230,7 +230,9 @@ def parse_json(path: str, fh) -> Iterator[dict]:
 
 def parse_any(path: str) -> Iterator[dict]:
     with open(path, "rb") as fh:
-        magic = fh.read(2)
+        head = fh.read(64)
+    magic = head[:2]
+    stripped = head.lstrip()[:1]      # leading whitespace before { or [ is common
     if magic == b"PK":
         with zipfile.ZipFile(path) as z:
             for n in z.namelist():
@@ -238,7 +240,7 @@ def parse_any(path: str) -> Iterator[dict]:
                     continue
                 with z.open(n) as inner:
                     data = inner.read()
-                sniff = data[:1]
+                sniff = data.lstrip()[:1]   # some publishers emit a leading space
                 buf = io.StringIO(data.decode("utf-8", "replace"))
                 if sniff in (b"{", b"["):
                     tmp = path + ".inner.json"
@@ -252,7 +254,7 @@ def parse_any(path: str) -> Iterator[dict]:
                 else:
                     yield from parse_csv(path, buf)
         return
-    if magic[:1] in (b"{", b"["):
+    if stripped in (b"{", b"["):
         with open(path, encoding="utf-8", errors="replace") as fh:
             yield from parse_json(path, fh)
     else:

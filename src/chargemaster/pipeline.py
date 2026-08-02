@@ -104,7 +104,7 @@ if __name__ == "__main__":
                 n_done += 1
             except Exception as e:
                 n_fail += 1
-                log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:50]}")
+                log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:44]} :: {str(e)[:90]}")
             finally:
                 if os.path.exists(p):
                     os.remove(p)          # discard raw regardless
