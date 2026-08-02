@@ -61,3 +61,35 @@ gross vs cheapest             9.2x
 74 of 118 payer-plans carry a dollar rate for this row. The remainder are blank or
 expressed as percentages/algorithms, which CMS permits -- the attestation in row 1
 addresses exactly this case.
+
+## Trap 2: CMS permits TWO CSV shapes
+
+Handling only "wide" silently drops every negotiated rate from "tall" publishers.
+
+| | wide | tall |
+|---|---|---|
+| example | MD Anderson | Baylor Scott & White |
+| columns | 1,277 | 29 |
+| payer encoding | a repeating 9-column block **per payer-plan** | `payer_name` / `plan_name` **columns**, one row per payer-plan-code |
+| detection | `standard_charge\|{payer}\|{plan}\|negotiated_dollar` columns exist | `payer_name` and `standard_charge\|negotiated_dollar` columns exist |
+
+The failure is silent: a wide-only parser finds no payer columns in a tall file,
+emits one gross/cash row per item, and reports success.
+
+**Detected by comparing disclosure rates across source formats:**
+
+```
+JSON-sourced   48.2M rows   negotiated: 40.4M  (84%)
+CSV-sourced    54.5M rows   negotiated:  0.9M  (1.7%)   <- implausible
+```
+
+Impact: **373 parquet files** covering systems including Encompass (185),
+Baylor Scott & White (30), AdventHealth (23), Texas Health (22) and Memorial
+Hermann (19) had zero negotiated rates and required re-processing.
+
+A further 94 files sourced from JSON/zip also carry no negotiated rates -- those
+appear to be genuine non-disclosure rather than a parsing gap.
+
+**Lesson:** cross-check derived metrics by source format. A parser that reports
+success while dropping the most valuable column is far more dangerous than one
+that crashes.

@@ -124,7 +124,13 @@ def parse_csv(path: str, raw: io.TextIOBase) -> Iterator[dict]:
 
     idx = {c: i for i, c in enumerate(hdr)}
     code_slots = [(idx[f"code|{i}"], idx[f"code|{i}|type"])
-                  for i in range(1, 6) if f"code|{i}" in idx and f"code|{i}|type" in idx]
+                  for i in range(1, 8) if f"code|{i}" in idx and f"code|{i}|type" in idx]
+
+    # CMS permits two CSV shapes. "Wide" repeats a 9-column block per payer-plan
+    # (MD Anderson: 1,277 columns). "Tall" carries payer_name / plan_name as
+    # columns with one row per payer-plan-code (Baylor Scott & White: 29 columns).
+    # Handling only wide silently drops every negotiated rate from tall files.
+    is_tall = "payer_name" in idx and "standard_charge|negotiated_dollar" in idx
     payer_cols = []
     for c, i in idx.items():
         m = re.match(r"standard_charge\|(.+)\|(.+)\|negotiated_dollar$", c)
@@ -139,6 +145,27 @@ def parse_csv(path: str, raw: io.TextIOBase) -> Iterator[dict]:
 
     def cell(row, i):
         return row[i] if i is not None and i < len(row) else None
+
+    if is_tall:
+        P, PL = idx["payer_name"], idx.get("plan_name")
+        ND = idx["standard_charge|negotiated_dollar"]
+        NP = idx.get("standard_charge|negotiated_percentage")
+        MT = idx.get("standard_charge|methodology")
+        for row in rd:
+            if len(row) < 10:
+                continue
+            code, ctype, allc = _pick_code([(cell(row, c), cell(row, t)) for c, t in code_slots])
+            payer = cell(row, P)
+            yield {**base, "description": cell(row, desc), "code": code,
+                   "code_type": ctype, "all_codes": allc,
+                   "setting": cell(row, setting), "billing_class": cell(row, bclass),
+                   "gross_charge": _f(cell(row, g)), "discounted_cash": _f(cell(row, dc)),
+                   "min_charge": _f(cell(row, mn)), "max_charge": _f(cell(row, mx)),
+                   "payer_name": payer or None, "plan_name": cell(row, PL),
+                   "negotiated_dollar": _f(cell(row, ND)),
+                   "negotiated_percentage": _f(cell(row, NP)),
+                   "methodology": cell(row, MT)}
+        return
 
     for row in rd:
         if len(row) < 10:
