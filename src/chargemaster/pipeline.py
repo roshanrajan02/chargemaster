@@ -41,7 +41,13 @@ SOLO_PARSE_BYTES = float(os.environ.get("SOLO_PARSE_GB", "2")) * 1e9
 PARSE_TIMEOUT = int(os.environ.get("PARSE_TIMEOUT", "3600"))
 
 
-PROGRESS_TIMEOUT = int(os.environ.get("PROGRESS_TIMEOUT", "1200"))
+# 20 min was calibrated when batches held many small files and something settled
+# every few minutes. The tail is different: a single 2-4 GB solo parse runs well
+# past 20 min on one worker -- the 2.3 GB Atrium file was still going at 25 --
+# so the old default guaranteed a kill mid-parse and an identical retry forever.
+# Kept under PARSE_TIMEOUT so a genuinely wedged pool is still the thing that
+# trips first.
+PROGRESS_TIMEOUT = int(os.environ.get("PROGRESS_TIMEOUT", "3000"))
 _last_progress = time.time()
 
 
@@ -237,8 +243,17 @@ if __name__ == "__main__":
                 except Exception as e:
                     n_fail += 1
                     log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:44]} :: {str(e)[:90]}")
-                    mark_progress()
                 finally:
+                    # Any settled parse is forward motion, success included. Only
+                    # the failure path stamped before, which was survivable while
+                    # small files dominated: a batch downloaded often enough to
+                    # keep the clock fresh. It stops being survivable at the tail,
+                    # where todo is sorted small-first so only multi-GB solo
+                    # parses remain -- nothing downloads, nothing fails, and a
+                    # parse legitimately running longer than PROGRESS_TIMEOUT
+                    # looks exactly like a wedge. The watchdog then kills it
+                    # mid-parse and the restart repeats it forever.
+                    mark_progress()
                     if os.path.exists(p):
                         os.remove(p)      # discard raw regardless
 
