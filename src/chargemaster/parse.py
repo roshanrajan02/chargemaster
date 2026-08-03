@@ -342,10 +342,22 @@ def to_parquet(path: str, out_dir: str) -> tuple[int, int]:
 
 
 
+def peak_rss_gb() -> float:
+    """Peak resident set for this process, in GB. Diagnostic for OOM hunting."""
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e9
+
+
 def _worker(path: str, out_dir: str, discard: bool) -> tuple[int, int, int]:
     """Parse one file in a subprocess. Returns (rows, parquet_bytes, raw_bytes)."""
     raw = os.path.getsize(path)
     n, w = to_parquet(path, out_dir)
+    # Jetsam killed two runs without saying which file did it. Surface any parse
+    # whose footprint is disproportionate to its input so the culprit is nameable.
+    peak = peak_rss_gb()
+    if peak > 1.5:
+        print(f"  HIGH-RSS {peak:.2f} GB peak  raw {raw/1e9:.2f} GB  "
+              f"{os.path.basename(path)[:50]}", flush=True)
     if discard and os.path.exists(path):
         os.remove(path)
     return n, w, raw

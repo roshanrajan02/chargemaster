@@ -31,6 +31,7 @@ WORKERS = 5
 # so core count is the wrong bound. 6 workers exhausted swap and the OS killed the
 # run; 3 leaves headroom while still keeping parse off the critical path.
 PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", "3"))
+SOLO_PARSE_BYTES = float(os.environ.get("SOLO_PARSE_GB", "2")) * 1e9
 
 
 def log(m: str) -> None:
@@ -151,8 +152,9 @@ if __name__ == "__main__":
         # overlap. Fanning the parse across cores makes download the limiter again.
         paths = [p for p in results if p]
         n_fail += len(results) - len(paths)
-        with ProcessPoolExecutor(max_workers=PARSE_WORKERS) as ex:
-            futs = {ex.submit(_worker, p, PQ, True): p for p in paths}
+
+        def collect(futs):
+            global rows_all, pq_all, n_done, n_fail
             for fut in as_completed(futs):
                 p = futs[fut]
                 try:
@@ -166,6 +168,19 @@ if __name__ == "__main__":
                 finally:
                     if os.path.exists(p):
                         os.remove(p)      # discard raw regardless
+
+        # Concurrency alone is not a memory bound -- N workers on N multi-GB files
+        # is what jetsam killed twice. Cap by input size too: anything genuinely
+        # large parses alone, so peak footprint tracks one file, not PARSE_WORKERS.
+        big = [p for p in paths if os.path.getsize(p) > SOLO_PARSE_BYTES]
+        small = [p for p in paths if p not in set(big)]
+        if small:
+            with ProcessPoolExecutor(max_workers=PARSE_WORKERS) as ex:
+                collect({ex.submit(_worker, p, PQ, True): p for p in small})
+        for p in big:
+            log(f"  solo parse {os.path.getsize(p)/1e9:.1f} GB {os.path.basename(p)[:44]}")
+            with ProcessPoolExecutor(max_workers=1) as ex:
+                collect({ex.submit(_worker, p, PQ, True): p})
         log(f"  [{n_done} done, {n_fail} failed] {rows_all:,} rows -> {pq_all/1e9:.2f} GB parquet")
 
     cap = BATCH_GB * 1e9
