@@ -172,10 +172,15 @@ if __name__ == "__main__":
         # Concurrency alone is not a memory bound -- N workers on N multi-GB files
         # is what jetsam killed twice. Cap by input size too: anything genuinely
         # large parses alone, so peak footprint tracks one file, not PARSE_WORKERS.
+        #
+        # Workers are also recycled every few files. A 0.41 GB CSV drives a worker
+        # to ~2 GB RSS and CPython does not return that to the OS, so long-lived
+        # workers ratchet upward until the machine has nothing left to give.
         big = [p for p in paths if os.path.getsize(p) > SOLO_PARSE_BYTES]
         small = [p for p in paths if p not in set(big)]
         if small:
-            with ProcessPoolExecutor(max_workers=PARSE_WORKERS) as ex:
+            with ProcessPoolExecutor(max_workers=PARSE_WORKERS,
+                                     max_tasks_per_child=3) as ex:
                 collect({ex.submit(_worker, p, PQ, True): p for p in small})
         for p in big:
             log(f"  solo parse {os.path.getsize(p)/1e9:.1f} GB {os.path.basename(p)[:44]}")
