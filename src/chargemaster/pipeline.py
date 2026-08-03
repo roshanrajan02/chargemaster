@@ -38,6 +38,33 @@ WORKERS = 5
 # run; 3 leaves headroom while still keeping parse off the critical path.
 PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", "3"))
 SOLO_PARSE_BYTES = float(os.environ.get("SOLO_PARSE_GB", "2")) * 1e9
+PARSE_TIMEOUT = int(os.environ.get("PARSE_TIMEOUT", "3600"))
+
+
+PROGRESS_TIMEOUT = int(os.environ.get("PROGRESS_TIMEOUT", "1200"))
+_last_progress = time.time()
+
+
+def watch_progress(interval: int = 60) -> None:
+    """Exit if nothing has progressed for PROGRESS_TIMEOUT, so the supervisor restarts.
+
+    A ProcessPoolExecutor whose worker dies mid-task can leave the parent parked
+    on a lock forever: 0% CPU, no open sockets, no error, no exit. That is
+    indistinguishable from healthy-but-slow unless something is watching the
+    clock. Converting any stall into a non-zero exit is more robust than trying
+    to enumerate the ways a pool can wedge.
+    """
+    import threading
+
+    def loop():
+        while True:
+            time.sleep(interval)
+            idle = time.time() - _last_progress
+            if idle > PROGRESS_TIMEOUT:
+                log(f"  STALLED {idle/60:.0f} min with no progress; exiting for restart")
+                os._exit(75)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def watch_memory(interval: int = 20) -> None:
@@ -65,6 +92,13 @@ def watch_memory(interval: int = 20) -> None:
             time.sleep(interval)
 
     threading.Thread(target=loop, daemon=True).start()
+
+
+def mark_progress() -> None:
+    """Stamp real forward motion. Deliberately NOT called by log(): the memory
+    sampler logs every 20s, so a log-based heartbeat would mask a total stall."""
+    global _last_progress
+    _last_progress = time.time()
 
 
 def log(m: str) -> None:
@@ -117,6 +151,7 @@ def download(rec: dict) -> str | None:
                     raise TimeoutError(f"stalled {STALL_SECONDS}s")
                 last_byte = now
         os.replace(tmp, path)
+        mark_progress()
         return path
     except Exception as e:
         if os.path.exists(tmp):
@@ -129,6 +164,7 @@ if __name__ == "__main__":
     os.makedirs(RAW, exist_ok=True)
     os.makedirs(PQ, exist_ok=True)
     watch_memory()
+    watch_progress()
     recs = json.load(open("data/transparency/national_mrf_urls.json"))
 
     # Resume on a VALID footer, not mere existence. A kill during parse leaves a
@@ -189,7 +225,9 @@ if __name__ == "__main__":
 
         def collect(futs):
             global rows_all, pq_all, n_done, n_fail
-            for fut in as_completed(futs):
+            # Bounded: an unbounded wait here is what parked the process for 19
+            # minutes with no CPU, no sockets and no error to show for it.
+            for fut in as_completed(futs, timeout=PARSE_TIMEOUT):
                 p = futs[fut]
                 try:
                     n, w, _ = fut.result()
@@ -199,6 +237,7 @@ if __name__ == "__main__":
                 except Exception as e:
                     n_fail += 1
                     log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:44]} :: {str(e)[:90]}")
+                    mark_progress()
                 finally:
                     if os.path.exists(p):
                         os.remove(p)      # discard raw regardless
@@ -213,8 +252,7 @@ if __name__ == "__main__":
         big = [p for p in paths if os.path.getsize(p) > SOLO_PARSE_BYTES]
         small = [p for p in paths if p not in set(big)]
         if small:
-            with ProcessPoolExecutor(max_workers=PARSE_WORKERS,
-                                     max_tasks_per_child=3) as ex:
+            with ProcessPoolExecutor(max_workers=PARSE_WORKERS) as ex:
                 collect({ex.submit(_worker, p, PQ, True): p for p in small})
         for p in big:
             log(f"  solo parse {os.path.getsize(p)/1e9:.1f} GB {os.path.basename(p)[:44]}")
