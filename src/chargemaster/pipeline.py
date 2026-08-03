@@ -27,7 +27,10 @@ PQ = "data/parquet"
 LOG = "data/transparency/pipeline.log"
 BATCH_GB = float(os.environ.get("BATCH_GB", "12"))
 WORKERS = 5
-PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", max(2, (os.cpu_count() or 4) - 2)))
+# 16 GB machine: each worker holds a 50k-row Arrow batch plus compression buffers,
+# so core count is the wrong bound. 6 workers exhausted swap and the OS killed the
+# run; 3 leaves headroom while still keeping parse off the critical path.
+PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", "3"))
 
 
 def log(m: str) -> None:

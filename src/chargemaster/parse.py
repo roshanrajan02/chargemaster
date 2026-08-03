@@ -26,6 +26,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import zipfile
 from typing import Iterator
@@ -193,24 +194,33 @@ def parse_csv(path: str, raw: io.TextIOBase) -> Iterator[dict]:
 
 # -------------------------------------------------------------------------- JSON
 
+def _open_json_bytes(path: str):
+    """Binary handle positioned past any UTF-8 BOM. ijson rejects the BOM bytes."""
+    h = open(path, "rb")
+    if h.read(3) != b"\xef\xbb\xbf":
+        h.seek(0)
+    return h
+
+
 def _json_items(path: str, fh) -> Iterator[tuple[dict, dict]]:
     """Yield (meta, item). Streams via ijson when the file is large."""
     if os.path.getsize(path) > LARGE_JSON:
         import ijson
         head = {}
+        bom = 3 if open(path, "rb").read(3) == b"\xef\xbb\xbf" else 0
         with open(path, "rb") as h:
             for k in ("hospital_name", "location_name", "last_updated_on", "version"):
-                h.seek(0)
+                h.seek(bom)
                 try:
                     head[k] = next(ijson.items(h, k), None)
                 except Exception:
                     head[k] = None
-            h.seek(0)
+            h.seek(bom)
             try:
                 head["hospital_address"] = next(ijson.items(h, "hospital_address"), None)
             except Exception:
                 head["hospital_address"] = None
-        with open(path, "rb") as h:
+        with _open_json_bytes(path) as h:
             for it in ijson.items(h, "standard_charge_information.item"):
                 yield head, it
     else:
@@ -255,34 +265,51 @@ def parse_json(path: str, fh) -> Iterator[dict]:
 
 # ------------------------------------------------------------------------ driver
 
+def _lead(b: bytes) -> bytes:
+    """First meaningful byte, ignoring a UTF-8 BOM and leading whitespace.
+
+    Publishers emit both. A BOM defeats a naive `{` check, which silently routes
+    JSON into the CSV parser and yields zero rows -- no error, just an empty
+    parquet that the resume check then treats as a finished facility.
+    """
+    if b.startswith(b"\xef\xbb\xbf"):
+        b = b[3:]
+    return b.lstrip()[:1]
+
+
 def parse_any(path: str) -> Iterator[dict]:
     with open(path, "rb") as fh:
         head = fh.read(64)
     magic = head[:2]
-    stripped = head.lstrip()[:1]      # leading whitespace before { or [ is common
+    stripped = _lead(head)
+    # Zip members must be STREAMED, never read whole. The obvious `inner.read()`
+    # materializes the decompressed member and then doubles it again as a str for
+    # StringIO -- a 3 GB CSV inside a zip becomes 10+ GB resident, and several
+    # parse workers doing that at once exhausted a 16 GB machine's swap.
     if magic == b"PK":
         with zipfile.ZipFile(path) as z:
             for n in z.namelist():
                 if n.endswith("/") or n.startswith("__MACOSX"):
                     continue
                 with z.open(n) as inner:
-                    data = inner.read()
-                sniff = data.lstrip()[:1]   # some publishers emit a leading space
-                buf = io.StringIO(data.decode("utf-8", "replace"))
-                if sniff in (b"{", b"["):
+                    sniff = inner.read(64)          # peek only
+                lead = _lead(sniff)
+                if lead in (b"{", b"["):
                     tmp = path + ".inner.json"
-                    with open(tmp, "wb") as t:
-                        t.write(data)
+                    with z.open(n) as inner, open(tmp, "wb") as t:
+                        shutil.copyfileobj(inner, t, 1 << 20)
                     try:
-                        with open(tmp, encoding="utf-8", errors="replace") as t:
+                        with open(tmp, encoding="utf-8-sig", errors="replace") as t:
                             yield from parse_json(tmp, t)
                     finally:
                         os.remove(tmp)
                 else:
-                    yield from parse_csv(path, buf)
+                    with z.open(n) as inner:
+                        yield from parse_csv(path, io.TextIOWrapper(
+                            inner, encoding="utf-8", errors="replace", newline=""))
         return
     if stripped in (b"{", b"["):
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
             yield from parse_json(path, fh)
     else:
         with open(path, encoding="utf-8", errors="replace", newline="") as fh:
