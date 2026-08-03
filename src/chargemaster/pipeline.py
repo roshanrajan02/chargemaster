@@ -174,6 +174,16 @@ def download(rec: dict) -> str | None:
                 if now - last_byte > STALL_SECONDS:
                     raise TimeoutError(f"stalled {STALL_SECONDS}s")
                 last_byte = now
+                # Arriving bytes are forward motion. Without this the global
+                # watchdog only ever hears about a download when it FINISHES,
+                # so any transfer longer than PROGRESS_TIMEOUT is indistinguish-
+                # able from a wedge. MAX_SECONDS allows 6 hours precisely so
+                # huge files can land; the 43.6 GB Utah file needs ~3.7 h at the
+                # 3.4 MB/s these hosts give, and was being killed at 50 min and
+                # restarted from zero every cycle, discarding the .part each
+                # time. STALL_SECONDS above still catches a socket gone quiet,
+                # so nothing is masked -- only healthy slowness is tolerated.
+                mark_progress()
         os.replace(tmp, path)
         mark_progress()
         return path
