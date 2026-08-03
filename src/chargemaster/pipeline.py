@@ -16,10 +16,10 @@ import re
 import sys
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from chargemaster.parse import to_parquet  # noqa: E402
+from chargemaster.parse import _worker  # noqa: E402
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 RAW = "data/transparency/mrfs"
@@ -27,6 +27,7 @@ PQ = "data/parquet"
 LOG = "data/transparency/pipeline.log"
 BATCH_GB = float(os.environ.get("BATCH_GB", "12"))
 WORKERS = 5
+PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", max(2, (os.cpu_count() or 4) - 2)))
 
 
 def log(m: str) -> None:
@@ -92,7 +93,25 @@ if __name__ == "__main__":
     os.makedirs(PQ, exist_ok=True)
     recs = json.load(open("data/transparency/national_mrf_urls.json"))
 
-    todo = [r for r in recs if not os.path.exists(os.path.join(PQ, stem_for(r) + ".parquet"))]
+    # Resume on a VALID footer, not mere existence. A kill during parse leaves a
+    # truncated .parquet behind; an existence check then treats that facility as
+    # finished and skips it forever. Two facilities were silently lost this way
+    # before the footer check replaced it. Reading a footer is cheap.
+    import pyarrow.parquet as _pq
+
+    def finished(stem: str) -> bool:
+        p = os.path.join(PQ, stem + ".parquet")
+        if not os.path.exists(p):
+            return False
+        try:
+            _pq.ParquetFile(p).metadata
+            return True
+        except Exception:
+            os.remove(p)                  # truncated: redo it
+            log(f"  discarding truncated parquet {stem[:50]}")
+            return False
+
+    todo = [r for r in recs if not finished(stem_for(r))]
 
     # Attach known content lengths so batches can be bounded by BYTES, not count.
     # File sizes are wildly skewed -- median 56 MB but one file is 43.6 GB -- so a
@@ -124,21 +143,26 @@ if __name__ == "__main__":
                 except Exception as e:
                     log(f"  dl-timeout {type(e).__name__}")
                     results.append(None)
-        for p in results:
-            if not p:
-                n_fail += 1
-                continue
-            try:
-                n, w = to_parquet(p, PQ)
-                rows_all += n
-                pq_all += w
-                n_done += 1
-            except Exception as e:
-                n_fail += 1
-                log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:44]} :: {str(e)[:90]}")
-            finally:
-                if os.path.exists(p):
-                    os.remove(p)          # discard raw regardless
+        # Parsing was the real bottleneck, not bandwidth: downloads run 5-wide at
+        # ~18 MB/s while a serial parse manages ~11 MB/s, and the two stages do not
+        # overlap. Fanning the parse across cores makes download the limiter again.
+        paths = [p for p in results if p]
+        n_fail += len(results) - len(paths)
+        with ProcessPoolExecutor(max_workers=PARSE_WORKERS) as ex:
+            futs = {ex.submit(_worker, p, PQ, True): p for p in paths}
+            for fut in as_completed(futs):
+                p = futs[fut]
+                try:
+                    n, w, _ = fut.result()
+                    rows_all += n
+                    pq_all += w
+                    n_done += 1
+                except Exception as e:
+                    n_fail += 1
+                    log(f"  parse-fail {type(e).__name__}: {os.path.basename(p)[:44]} :: {str(e)[:90]}")
+                finally:
+                    if os.path.exists(p):
+                        os.remove(p)      # discard raw regardless
         log(f"  [{n_done} done, {n_fail} failed] {rows_all:,} rows -> {pq_all/1e9:.2f} GB parquet")
 
     cap = BATCH_GB * 1e9
