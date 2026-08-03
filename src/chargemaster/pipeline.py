@@ -25,11 +25,13 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML,
 RAW = "data/transparency/mrfs"
 PQ = "data/parquet"
 LOG = "data/transparency/pipeline.log"
-# 12 GB of raw files staged on a 16 GB machine is itself the problem: every byte
-# written lands in the page cache, and the third jetsam kill came during DOWNLOAD,
-# with no parse running and no HIGH-RSS line logged. Disk headroom was never the
-# binding constraint here -- memory was.
-BATCH_GB = float(os.environ.get("BATCH_GB", "4"))
+# The batch budget bounds staged bytes, but it also silently bounds PARALLELISM:
+# 49 of the remaining files are 2-4 GB, and a 4 GB cap lets only one of them into
+# a batch at a time, serializing 134 GB that could otherwise overlap. Measured
+# parse cost is only 0.3x the input, so the earlier 5x figure -- a worker's
+# cumulative high-water mark, not a per-file cost -- overstated the memory risk.
+# 8 GB restores overlap; the supervisor absorbs a kill for the price of one batch.
+BATCH_GB = float(os.environ.get("BATCH_GB", "8"))
 WORKERS = 5
 # 16 GB machine: each worker holds a 50k-row Arrow batch plus compression buffers,
 # so core count is the wrong bound. 6 workers exhausted swap and the OS killed the
