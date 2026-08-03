@@ -25,13 +25,44 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML,
 RAW = "data/transparency/mrfs"
 PQ = "data/parquet"
 LOG = "data/transparency/pipeline.log"
-BATCH_GB = float(os.environ.get("BATCH_GB", "12"))
+# 12 GB of raw files staged on a 16 GB machine is itself the problem: every byte
+# written lands in the page cache, and the third jetsam kill came during DOWNLOAD,
+# with no parse running and no HIGH-RSS line logged. Disk headroom was never the
+# binding constraint here -- memory was.
+BATCH_GB = float(os.environ.get("BATCH_GB", "4"))
 WORKERS = 5
 # 16 GB machine: each worker holds a 50k-row Arrow batch plus compression buffers,
 # so core count is the wrong bound. 6 workers exhausted swap and the OS killed the
 # run; 3 leaves headroom while still keeping parse off the critical path.
 PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", "3"))
 SOLO_PARSE_BYTES = float(os.environ.get("SOLO_PARSE_GB", "2")) * 1e9
+
+
+def watch_memory(interval: int = 20) -> None:
+    """Log available memory as it falls.
+
+    Three runs were killed by jetsam with nothing in the log to say why. A kill
+    leaves no traceback and no exit message, so without a running sample there is
+    no evidence afterwards about which phase was holding memory.
+    """
+    import subprocess
+    import threading
+
+    def loop():
+        while True:
+            try:
+                out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+                page = int(re.search(r"page size of (\d+)", out).group(1))
+                free = int(re.search(r"Pages free:\s+(\d+)", out).group(1))
+                inact = int(re.search(r"Pages inactive:\s+(\d+)", out).group(1))
+                avail = (free + inact) * page / 1e9
+                if avail < 2.5:
+                    log(f"  MEM-LOW {avail:.2f} GB available")
+            except Exception:
+                pass
+            time.sleep(interval)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def log(m: str) -> None:
@@ -95,6 +126,7 @@ def download(rec: dict) -> str | None:
 if __name__ == "__main__":
     os.makedirs(RAW, exist_ok=True)
     os.makedirs(PQ, exist_ok=True)
+    watch_memory()
     recs = json.load(open("data/transparency/national_mrf_urls.json"))
 
     # Resume on a VALID footer, not mere existence. A kill during parse leaves a
