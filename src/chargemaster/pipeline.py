@@ -159,10 +159,41 @@ def download(rec: dict) -> str | None:
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
     tmp = path + ".part"
+    meta = tmp + ".meta"
     try:
-        req = urllib.request.Request(rec["url"], headers={"User-Agent": UA})
+        # Resume a partial transfer instead of restarting it. A 43.6 GB file is
+        # ~3.7 h on these hosts, so any interruption -- watchdog, jetsam, a kill
+        # -- used to throw away hours and begin again at zero, which is why that
+        # file never landed. The .part is only ever non-empty after a 2xx, since
+        # urlopen raises on 4xx/5xx before the file is opened, so partial bytes
+        # are always real payload rather than a saved error page.
+        have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        headers = {"User-Agent": UA}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+            # If-Range makes the server decide: it returns 206 only if the file
+            # is byte-for-byte what we started from, and a full 200 if it has
+            # changed underneath us. Without the validator a monthly refresh
+            # mid-download would splice two different files together and the
+            # corruption would not surface until parse, if at all.
+            if os.path.exists(meta):
+                with open(meta) as fh:
+                    v = fh.read().strip()
+                if v:
+                    headers["If-Range"] = v
+        req = urllib.request.Request(rec["url"], headers=headers)
         started = last_byte = time.time()
-        with urllib.request.urlopen(req, timeout=SOCK_TIMEOUT) as r, open(tmp, "wb") as fh:
+        resp = urllib.request.urlopen(req, timeout=SOCK_TIMEOUT)
+        resuming = have > 0 and resp.status == 206
+        if have and not resuming:
+            log(f"  resume declined ({resp.status}), restarting {os.path.basename(path)[:40]}")
+        elif resuming:
+            log(f"  resuming {os.path.basename(path)[:40]} at {have/1e9:.2f} GB")
+        validator = resp.headers.get("ETag") or resp.headers.get("Last-Modified")
+        if validator and not resuming:
+            with open(meta, "w") as fh:
+                fh.write(validator)
+        with resp as r, open(tmp, "ab" if resuming else "wb") as fh:
             while True:
                 chunk = r.read(1 << 20)
                 now = time.time()
@@ -185,11 +216,19 @@ def download(rec: dict) -> str | None:
                 # so nothing is masked -- only healthy slowness is tolerated.
                 mark_progress()
         os.replace(tmp, path)
+        if os.path.exists(meta):
+            os.remove(meta)
         mark_progress()
         return path
     except Exception as e:
-        if os.path.exists(tmp):
+        # Keep the .part: it is resumable payload, and discarding it is exactly
+        # what made the largest files unreachable. Drop it only when it holds
+        # nothing worth resuming, so a zero-byte stub cannot pin a stale
+        # validator and make the next attempt look like a resume.
+        if os.path.exists(tmp) and os.path.getsize(tmp) == 0:
             os.remove(tmp)
+            if os.path.exists(meta):
+                os.remove(meta)
         log(f"  dl-fail {type(e).__name__} {rec['url'][:80]}")
         return None
 
