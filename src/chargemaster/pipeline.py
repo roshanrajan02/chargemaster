@@ -40,6 +40,24 @@ PARSE_WORKERS = int(os.environ.get("PARSE_WORKERS", "3"))
 SOLO_PARSE_BYTES = float(os.environ.get("SOLO_PARSE_GB", "2")) * 1e9
 PARSE_TIMEOUT = int(os.environ.get("PARSE_TIMEOUT", "3600"))
 
+# Hosts that refuse a connection outright, from a HEAD probe of every outstanding
+# URL on 2026-08-03: all 16 hang until timeout rather than answering. Each one
+# then costs the full download ceiling, and with the tail down to a few dozen
+# facilities that consumed an entire watchdog window per cycle -- long enough
+# that md.utah.edu, which answers 200, was never once reached in any run.
+#
+# Deliberately NOT a general failure blocklist. 470 facilities that eventually
+# succeeded had failed at least once first, and the whole 403 block (Hopkins,
+# City of Hope, Nuvance) came back on retry. Only no-connection hosts and hard
+# 404s belong here. SKIP_DEAD=0 retries them anyway.
+SKIP_DEAD = os.environ.get("SKIP_DEAD", "1") == "1"
+DEAD_HOSTS = {"rca.elevatepfs.com", "apps.para-hcfs.com", "baycare.org"}
+DEAD_URLS = {
+    "https://www.midlandhealth.org/Uploads/Public/Documents/Price",
+    "https://sthpiprd.blob.core.windows.net/machine-readable-files/9152/"
+    "841033516_uchealth-parkview-medical-center_standardcharges.csv",
+}
+
 
 # 20 min was calibrated when batches held many small files and something settled
 # every few minutes. The tail is different: a single 2-4 GB solo parse runs well
@@ -192,6 +210,25 @@ if __name__ == "__main__":
             return False
 
     todo = [r for r in recs if not finished(stem_for(r))]
+
+    def unreachable(rec: dict) -> bool:
+        if not SKIP_DEAD:
+            return False
+        m = re.match(r"(?:https?://)?([^/]+)", rec["url"])   # some URLs omit the scheme
+        return (m and m.group(1).lower() in DEAD_HOSTS) or rec["url"] in DEAD_URLS
+
+    # Announce the drop rather than shrinking the work list quietly: a skipped
+    # facility is missing coverage, and a silent skip reads as "collected".
+    skipped = [r for r in todo if unreachable(r)]
+    if skipped:
+        from collections import Counter
+
+        breakdown = Counter(
+            re.match(r"(?:https?://)?([^/]+)", r["url"]).group(1).lower() for r in skipped
+        )
+        log(f"  skipping {len(skipped)} unreachable: "
+            + ", ".join(f"{h} x{n}" for h, n in breakdown.most_common()))
+        todo = [r for r in todo if not unreachable(r)]
 
     # Attach known content lengths so batches can be bounded by BYTES, not count.
     # File sizes are wildly skewed -- median 56 MB but one file is 43.6 GB -- so a
