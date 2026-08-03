@@ -17,6 +17,7 @@ Quality rules applied here, not in the UI, so every consumer inherits them:
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -28,6 +29,62 @@ MIN_RATE = 1.0        # below this is a placeholder, not a price
 MIN_PAYERS = 3        # fewer than this cannot support a spread claim
 OUTLIER_MULT = 50     # reject rates >50x / <1/50th the code's cross-hospital median
 STD_CODES = ("CPT", "HCPCS", "MS-DRG", "APR-DRG", "APC")
+
+
+def build_source_dim(con) -> None:
+    """One row per source MRF: the citation behind every figure.
+
+    Without this, a number in the UI is unfalsifiable -- there is no way for a
+    reader to go from a displayed rate back to the hospital's own published file.
+    Every aggregate therefore carries source_file, and this table resolves that
+    to a URL, the hospital's stated last_updated, and when we retrieved it.
+    """
+    import glob
+    import json
+    import datetime
+
+    T = os.path.join(BASE, "data", "transparency")
+
+    def load(name):
+        p = os.path.join(T, name)
+        return json.load(open(p)) if os.path.exists(p) else []
+
+    meta = {}
+    for r in load("all_mrf_manifest.json") + load("new_manifest.json"):
+        meta[r["url"]] = r
+
+    rows = []
+    for rec in load("national_mrf_urls.json"):
+        ref = rec["refs"][0]
+        stem = re.sub(r"[^a-z0-9]+", "_",
+                      f"{ref['system']}_{ref['location']}".lower()).strip("_")[:80]
+        pq_path = os.path.join(BASE, "data", "parquet", stem + ".parquet")
+        if not os.path.exists(pq_path):
+            continue                      # not collected; nothing cites it
+        m = meta.get(rec["url"], {})
+        rows.append({
+            "stem": stem,
+            "url": rec["url"],
+            "system": ref["system"],
+            "location": ref["location"],
+            "mrf_bytes": m.get("bytes"),
+            "http_status": m.get("http"),
+            "etag": m.get("etag"),
+            "retrieved_at": datetime.datetime.fromtimestamp(
+                os.path.getmtime(pq_path)).isoformat(timespec="seconds"),
+        })
+
+    con.execute("create or replace table source_dim as select * from (select 1) where false")
+    if rows:
+        import pyarrow as pa
+        import pyarrow.parquet as pq_mod
+        tbl = pa.Table.from_pylist(rows)
+        pq_mod.write_table(tbl, os.path.join(OUT, "source_dim.parquet"), compression="zstd")
+    print(f"  source_dim: {len(rows):,} MRFs with resolvable URLs")
+    missing = len(glob.glob(os.path.join(BASE, "data", "parquet", "*.parquet"))) - len(rows)
+    if missing > 0:
+        print(f"    WARNING {missing} parquet files have no URL in the manifest "
+              f"(uncitable -- exclude from the UI)")
 
 
 def register_payer_map(con, tbl) -> None:
@@ -102,6 +159,9 @@ def build(con, tbl) -> None:
           select code, code_type,
                  hospital_name, location_name, state,
                  any_value(description)                         as description,
+                 any_value(source_file)                         as source_file,
+                 count(distinct source_file)                    as n_sources,
+                 max(last_updated)                              as mrf_last_updated,
                  count(distinct payer)                          as n_payers,
                  count(*) filter (where negotiated_dollar > {MIN_RATE}) as n_rates,
                  min(negotiated_dollar)  filter (where negotiated_dollar > {MIN_RATE}) as rate_min,
@@ -121,6 +181,7 @@ def build(con, tbl) -> None:
     con.execute(f"""
         copy (
           select code, code_type, hospital_name, state, payer,
+                 any_value(source_file) as source_file,
                  bool_and(confident) as confident,
                  bool_or(state_inferred) as state_inferred,
                  median(negotiated_dollar) as rate,
@@ -149,6 +210,7 @@ def build(con, tbl) -> None:
         copy (
           select hospital_name, any_value(location_name) as location_name,
                  any_value(state) as state,
+                 string_agg(distinct source_file, ';') as source_files,
                  count(distinct code)   as n_codes,
                  count(distinct payer)  as n_payers,
                  count(*)               as n_rows,
@@ -170,6 +232,7 @@ if __name__ == "__main__":
     con, tbl = connect(files)
     register_payer_map(con, tbl)
     build(con, tbl)
+    build_source_dim(con)
 
     # headline sanity check -- widest defensible spreads
     print(f"\nWIDEST SPREADS (>= {MIN_PAYERS} payers, rates > ${MIN_RATE:.0f}):")

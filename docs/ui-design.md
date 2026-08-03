@@ -105,6 +105,44 @@ That means:
 
 Next.js static export -> any CDN. Parquet files alongside.
 
+## Provenance: every figure must be traceable
+
+The first serious objection to this project will be "you made these numbers up."
+It has to be answerable in one click, from any figure on any screen.
+
+`source_dim.parquet` (1,644 rows, 103 KB -- load it eagerly) resolves a
+`source_file` to its citation:
+
+```
+stem | url | system | location | mrf_bytes | http_status | etag | retrieved_at
+```
+
+`code_hospital`, `code_hospital_payer`, and `hospital_dim` all carry `source_file`,
+so any displayed rate joins straight to the hospital's own published file.
+
+**What every price view must show:**
+
+- the hospital's MRF URL, linked, exactly as the hospital published it
+- `mrf_last_updated` -- the hospital's own stated date, not ours
+- `retrieved_at` -- when we downloaded it, since MRFs change without notice
+- n_payers and disclosure rate next to any spread
+
+**Cite the hospital, not us.** The claim is "MD Anderson published this file, and
+this is what row N of it says," which the reader can verify independently. A
+figure that cannot be traced to a URL should not ship.
+
+**Attribute the rule too.** CMS requires these files under 45 CFR 180.50. Saying so
+tells a skeptical reader the data is a legal disclosure, not a scrape.
+
+**Uncitable rows must be excluded, not fudged.** The aggregate build warns when a
+parquet file has no URL in the manifest (currently 3). Those hospitals stay out of
+the UI rather than appearing with a blank source.
+
+**Methodology needs its own page**, linked from every view: outlier filtering,
+the $1 floor, payer normalization and its confidence flags, and the coverage
+caveat below. Anyone checking our work should be able to find the rules without
+reading the code.
+
 ## Landmines
 
 **CPT descriptions are AMA copyright.** We can publish CPT *codes* but not AMA's
