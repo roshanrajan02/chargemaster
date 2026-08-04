@@ -15,3 +15,15 @@ venv/
 
 # OS
 .DS_Store
+
+# Secrets
+.env
+
+# Synthetic population: regenerable from Synthea with the recorded seed, and
+# two files exceed GitHub's 100 MB limit.
+data/synthea_pop/
+
+# Derived from UMLS: contains AMA-licensed CPT descriptors. Regenerable with
+# your own key via src/chargemaster/snomed_crosswalk.py
+crosswalk/snomed_to_billing.json
+crosswalk/snomed_to_billing_athena.json
